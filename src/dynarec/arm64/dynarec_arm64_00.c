@@ -4491,7 +4491,8 @@ uintptr_t dynarec64_00(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int nin
                         x87_purgecache(dyn, ninst, 0, x3, x1, x4);
                     if ((BOX64ENV(log)<2 && !BOX64ENV(rolling_log)) && dyn->insts[ninst].natcall && tmp) {
                         //GETIP(ip+3+8+8); // read the 0xCC
-                        pons_calln_info = simpleWrapperInfo(*(wrapper_t*)(dyn->insts[ninst].natcall+2));
+                        pons_calln_info = simpleWrapperInfo(*(wrapper_t*)(dyn->insts[ninst].natcall+2))
+                                        | (!dyn->insts[ninst].retn ? 0x40 : 0);
                         call_n(dyn, ninst, (void*)(dyn->insts[ninst].natcall+2+8), tmp);
                         SMWRITE2();
                         if (!dyn->insts[ninst].retn) {

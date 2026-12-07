@@ -848,6 +848,19 @@ void call_n(dynarec_arm_t* dyn, int ninst, void* fnc, int w)
 #else
     int check_round = 0;
 #endif
+    // Pons 0021: keep emu->eflags and emu->regs[_SP/_BP] synced before BLR so
+    // any GO() native function that synchronously calls back into x86 (e.g.
+    // libpulse pa_stream_connect_playback -> pulse_stream_state via RunFunctionFmt)
+    // runs its callback on the live x86 stack instead of stale emu->regs[_SP/_BP].
+    // When bit 0x40 is set (Pons 0019 skipped PUSH1(retaddr)), subtract 8 so
+    // RunFunctionFmt sees the standard SysV post-CALL RSP%16==8 alignment.
+    STRx_U12(xFlags, xEmu, offsetof(x64emu_t, eflags));
+    if (info & 0x40) {
+        SUBx_U12(x1, xRSP, 8);
+        STPx_S7_offset(x1, xRBP, xEmu, offsetof(x64emu_t, regs[_SP]));
+    } else {
+        STPx_S7_offset(xRSP, xRBP, xEmu, offsetof(x64emu_t, regs[_SP]));
+    }
     // prepare only the integer args this wrapper actually takes (0018)
     if (nint >= 1) MOVx_REG(0, xRDI);
     if (nint >= 2) MOVx_REG(x1, xRSI);
