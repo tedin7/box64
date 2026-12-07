@@ -1257,6 +1257,7 @@
 #define emit_cmp8_0     STEPNAME(emit_cmp8_0)
 #define emit_cmp16_0    STEPNAME(emit_cmp16_0)
 #define emit_cmp32_0    STEPNAME(emit_cmp32_0)
+#define emit_cmp32_c    STEPNAME(emit_cmp32_c)
 #define emit_test8      STEPNAME(emit_test8)
 #define emit_test8c     STEPNAME(emit_test8c)
 #define emit_test16     STEPNAME(emit_test16)
@@ -1442,6 +1443,7 @@ void emit_cmp32(dynarec_arm_t* dyn, int ninst, rex_t rex, int s1, int s2, int s3
 void emit_cmp8_0(dynarec_arm_t* dyn, int ninst, int s1, int s3, int s4);
 void emit_cmp16_0(dynarec_arm_t* dyn, int ninst, int s1, int s3, int s4);
 void emit_cmp32_0(dynarec_arm_t* dyn, int ninst, rex_t rex, int s1, int s3, int s4);
+void emit_cmp32_c(dynarec_arm_t* dyn, int ninst, rex_t rex, int s1, int64_t c, int s2, int s3, int s4, int s5);
 void emit_test8(dynarec_arm_t* dyn, int ninst, int s1, int s2, int s3, int s4);
 void emit_test8c(dynarec_arm_t* dyn, int ninst, int s1, uint32_t c, int s3, int s4);
 void emit_test16(dynarec_arm_t* dyn, int ninst, int s1, int s2, int s3, int s4);
@@ -1959,5 +1961,24 @@ uintptr_t dynarec64_AVX_F3_0F38(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip
         if (dyn->use_ymm && (ok > 0) && reset_n == -1 && dyn->insts[ninst + 1].purge_ymm) \
             avx_purge_ymm(dyn, ninst, dyn->insts[ninst + 1].purge_ymm, x1); \
     } while (0)
+
+// Pons 0006/0007: register-offset [base + index << scale] with no disp/seg, 64-bit addr.
+static inline int pons_sib_regoff(uintptr_t addr, uint8_t nextop, rex_t rex, int size_log2,
+                                  uint8_t* base, uint8_t* index, uint8_t* shifted)
+{
+    if ((nextop & 0xC7) != 0x04 || rex.seg || rex.is32bits || rex.is67)
+        return 0;
+    uint8_t sib = *(uint8_t*)addr;
+    int scale = sib >> 6;
+    if ((sib & 7) == 5 || (scale != 0 && scale != size_log2))
+        return 0;
+    int idx = ((sib >> 3) & 7) + (rex.x << 3);
+    if (idx == 4)
+        return 0;
+    *base = TO_NAT((sib & 7) + (rex.b << 3));
+    *index = TO_NAT(idx);
+    *shifted = scale != 0;
+    return 1;
+}
 
 #endif //__DYNAREC_ARM64_HELPER_H__
