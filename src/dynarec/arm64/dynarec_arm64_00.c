@@ -24,6 +24,9 @@
 #include "arm64_printer.h"
 #include "dynarec_arm64_private.h"
 #include "dynarec_arm64_functions.h"
+extern int simpleWrapperInfo(wrapper_t fun);
+extern __thread int pons_calln_info;
+extern __thread int pons_skip_xmm0_ninst;
 #include "../dynarec_helper.h"
 
 int isSimpleWrapper(wrapper_t fun);
@@ -756,7 +759,9 @@ uintptr_t dynarec64_00(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int nin
             INST_NAME("CMP EAX, Id");
             SETFLAGS(X_ALL, SF_SET_PENDING);
             i64 = F32S;
-            if(i64) {
+            if(i64 > 0 && i64 < 0x1000) {
+                emit_cmp32_c(dyn, ninst, rex, xRAX, i64, x2, x3, x4, x5);
+            } else if(i64) {
                 MOV64xw(x2, i64);
                 emit_cmp32(dyn, ninst, rex, xRAX, x2, x3, x4, x5);
             } else
@@ -1412,7 +1417,9 @@ uintptr_t dynarec64_00(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int nin
                     SETFLAGS(X_ALL, SF_SET_PENDING);
                     GETED((opcode==0x81)?4:1);
                     if(opcode==0x81) i64 = F32S; else i64 = F8S;
-                    if(i64) {
+                    if(i64 > 0 && i64 < 0x1000) {
+                        emit_cmp32_c(dyn, ninst, rex, ed, i64, x2, x3, x4, x5);
+                    } else if(i64) {
                         MOV64xw(x2, i64);
                         emit_cmp32(dyn, ninst, rex, ed, x2, x3, x4, x5);
                     } else
@@ -1572,6 +1579,12 @@ uintptr_t dynarec64_00(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int nin
                         RORxw(gd, gd, 8);
                     }
                     // gd restored after that
+                } else if(!dyn->insts[ninst].use_lrcpc && pons_sib_regoff(addr, nextop, rex, 2+rex.w, &ed, &wback, &u8)) {
+                    addr++; // the SIB byte
+                    lock = 0;
+                    if(!u8) STRxw_REG(gd, ed, wback);
+                    else if(rex.w) STRx_REG_LSL3(gd, ed, wback);
+                    else STRw_REG_LSL2(gd, ed, wback);
                 } else {
                     addr = geted(dyn, addr, ninst, nextop, &ed, x2, &fixedaddress, &unscaled, 0xfff << (2 + rex.w), (1 << (2 + rex.w)) - 1, rex, &lock, 0, 0);
                     if(!lock && !dyn->insts[ninst].use_lrcpc && VolatileFenceNeedsUnityFence(ip, fixedaddress)) {
@@ -1628,6 +1641,15 @@ uintptr_t dynarec64_00(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int nin
             if(MODREG) {
                 MOVxw_REG(gd, TO_NAT((nextop & 7) + (rex.b << 3)));
             } else {
+                if(!dyn->insts[ninst].use_lrcpc && !VolatileFenceNeedsUnityFence(ip, 0) && pons_sib_regoff(addr, nextop, rex, 2+rex.w, &ed, &wback, &u8)) {
+                    addr++; // the SIB byte
+                    lock = 0;
+                    SMREADLOCK(lock);
+                    if(!u8) LDRxw_REG(gd, ed, wback);
+                    else if(rex.w) LDRx_REG_LSL3(gd, ed, wback);
+                    else LDRw_REG_LSL2(gd, ed, wback);
+                    break;
+                }
                 addr = geted(dyn, addr, ninst, nextop, &ed, x2, &fixedaddress, &unscaled, 0xfff<<(2+rex.w), (1<<(2+rex.w))-1, rex, &lock, 0, 0);
                 if(!lock && !dyn->insts[ninst].use_lrcpc && VolatileFenceNeedsUnityFence(ip, fixedaddress)) {
                     if(!dyn->insts[ninst].x64.strongmem && cpuext.lrcpc && cpuext.lrcpc2 && cpuext.uscat)
@@ -3610,6 +3632,7 @@ uintptr_t dynarec64_00(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int nin
                         x87_purgecache(dyn, ninst, 0, x3, x1, x4);
                     if ((BOX64ENV(log)<2 && !BOX64ENV(rolling_log) && !BOX64ENV(dynarec_test)) && tmp) {
                         //GETIP(ip+3+8+8); // read the 0xCC
+                        pons_calln_info = simpleWrapperInfo(*(wrapper_t*)(addr));
                         call_n(dyn, ninst, (void*)(addr+8), tmp);
                         SMWRITE2();
                         addr+=8+8;
@@ -4439,35 +4462,54 @@ uintptr_t dynarec64_00(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int nin
             switch(tmp) {
                 case 3:
                     SETFLAGS(X_ALL, SF_SET_NODF);    // Hack to set flags to "dont'care" state
-                    if(dyn->last_ip && (addr-dyn->last_ip<0x1000)) {
-                        ADDx_U12(x2, xRIP, addr-dyn->last_ip);
-                    } else if(dyn->last_ip && (dyn->last_ip-addr<0x1000)) {
-                        SUBx_U12(x2, xRIP, dyn->last_ip-addr);
-                    } else {
-                        if(dyn->need_reloc) {
-                            TABLE64(x2, addr);
-                        } else {
-                            MOV64x(x2, addr);
-                        }
-                    }
-                    PUSH1(x2);
-                    SKIPTEST(x1);    // disable test as this hack dos 2 instructions for 1
-                    // calling a native function
-                    SMEND();
-                    sse_purge07cache(dyn, ninst, x3);
                     if ((BOX64ENV(log) < 2 && !BOX64ENV(rolling_log) && !BOX64ENV(dynarec_test)) && dyn->insts[ninst].natcall) {
                         tmp=isSimpleWrapper(*(wrapper_t*)(dyn->insts[ninst].natcall+2));
                     } else
                         tmp=0;
+                    if (!((BOX64ENV(log)<2 && !BOX64ENV(rolling_log)) && dyn->insts[ninst].natcall && tmp && !dyn->insts[ninst].retn)) {
+                        if(dyn->last_ip && (addr-dyn->last_ip<0x1000)) {
+                            ADDx_U12(x2, xRIP, addr-dyn->last_ip);
+                        } else if(dyn->last_ip && (dyn->last_ip-addr<0x1000)) {
+                            SUBx_U12(x2, xRIP, dyn->last_ip-addr);
+                        } else {
+                            if(dyn->need_reloc) {
+                                TABLE64(x2, addr);
+                            } else {
+                                MOV64x(x2, addr);
+                            }
+                        }
+                        PUSH1(x2);
+                    }
+                    SKIPTEST(x1);    // disable test as this hack dos 2 instructions for 1
+                    // calling a native function
+                    SMEND();
+                    if (tmp < 0) pons_skip_xmm0_ninst = ninst;
+                    sse_purge07cache(dyn, ninst, x3);
                     MESSAGE(LOG_DUMP, "Native Call to %s (retn=%d, simpleWrapper=%d)\n", GetBridgeName((void*)(dyn->insts[ninst].natcall - 1)) ?: GetNativeName(GetNativeFnc(dyn->insts[ninst].natcall - 1), 1), dyn->insts[ninst].retn, tmp);
                     if(dyn->insts[ninst].natcall && isRetX87Wrapper(*(wrapper_t*)(dyn->insts[ninst].natcall+2)))
                     // return value will be on the stack, so the stack depth needs to be updated
                         x87_purgecache(dyn, ninst, 0, x3, x1, x4);
                     if ((BOX64ENV(log)<2 && !BOX64ENV(rolling_log)) && dyn->insts[ninst].natcall && tmp) {
                         //GETIP(ip+3+8+8); // read the 0xCC
+                        pons_calln_info = simpleWrapperInfo(*(wrapper_t*)(dyn->insts[ninst].natcall+2));
                         call_n(dyn, ninst, (void*)(dyn->insts[ninst].natcall+2+8), tmp);
                         SMWRITE2();
-                        POP1(xRIP);   // pop the return address
+                        if (!dyn->insts[ninst].retn) {
+                            // Pons 0019: update xRIP directly without x86 stack PUSH1/POP1
+                            if(dyn->last_ip && (addr-dyn->last_ip<0x1000)) {
+                                ADDx_U12(xRIP, xRIP, addr-dyn->last_ip);
+                            } else if(dyn->last_ip && (dyn->last_ip-addr<0x1000)) {
+                                SUBx_U12(xRIP, xRIP, dyn->last_ip-addr);
+                            } else {
+                                if(dyn->need_reloc) {
+                                    TABLE64(xRIP, addr);
+                                } else {
+                                    MOV64x(xRIP, addr);
+                                }
+                            }
+                        } else {
+                            POP1(xRIP);   // pop the return address
+                        }
                         dyn->last_ip = addr;
                     } else {
                         GETIP_(dyn->insts[ninst].natcall); // read the 0xCC already

@@ -22,6 +22,8 @@
 #include "arm64_printer.h"
 #include "dynarec_arm64_private.h"
 #include "dynarec_arm64_functions.h"
+extern int pons_callstats_on;
+uint64_t* pons_callstats_slot(void* fn, void* bridge);
 #include "../dynarec_helper.h"
 
 /* setup r2 to address pointed by ED, also fixaddress is an optionnal delta in the range [-absmax, +absmax], with delta&mask==0 to be added to ed for LDR/STR */
@@ -775,66 +777,134 @@ void call_d(dynarec_arm_t* dyn, int ninst, arm64_consts_t fnc, int ret, int arg1
     //SET_NODF();
 }
 
+// Pons 0008: XMM registers 0-7 that sse_purge07cache stored but left in their V regs.
+static __thread int pons_held_ninst = -1;
+static __thread uint8_t pons_held_xmm;
+#if STEP == 0
+__thread int pons_skip_xmm0_ninst = -1;
+#else
+extern __thread int pons_skip_xmm0_ninst;
+#endif
+
+// Pons 0016-0020: thread-local wrapper info passed from dynarec_arm64_00.c
+#if STEP == 0
+__thread int pons_calln_info = 6 | 0x20;
+#else
+extern __thread int pons_calln_info;
+#endif
+#define PONS_FRAME_EMU_OFFSET (ARM64_FRAME_FPCR_OFFSET + 8)
+
 void call_n(dynarec_arm_t* dyn, int ninst, void* fnc, int w)
 {
     MAYUSE(fnc);
+    int info = pons_calln_info;
+    int nint = info & 7;
+    if (nint > 6) nint = 6;
+    pons_calln_info = 6 | 0x20;
     dyn->insts[ninst].host_call = 1;
     dyn->insts[ninst].host_call_clobber = 1;
-    CHECK_DFNONE(1);
+    // Pons 0020: no CHECK_DFNONE(1) needed — native C simple wrapper never sees xEmu or emu->df!
     #if STEP == 0
     dyn->insts[ninst].nat_flags_op = NAT_FLAG_OP_UNUSABLE;
     #endif
-    STRx_U12(xFlags, xEmu, offsetof(x64emu_t, eflags));
     fpu_pushcache(dyn, ninst, x3, 1);
-    // x9..x15, x16,x17,x18 those needs to be saved by caller
-    // RDI, RSI, RDX, RCX, R8, R9 are used for function call
-    STPx_S7_preindex(xEmu, xRBX, xSP, -16);   // ARM64 stack needs to be 16byte aligned
-    STPx_S7_offset(xRSP, xRBP, xEmu, offsetof(x64emu_t, regs[_SP]));
-    // float and double args
+    // float and double args (while xEmu is still in x0)
     if(abs(w)>1) {
         MESSAGE(LOG_DUMP, "Getting %d XMM args\n", abs(w)-1);
         for(int i=0; i<abs(w)-1; ++i) {
-            sse_get_reg(dyn, ninst, x3, i, w);
+            if(pons_held_ninst==ninst && i<8 && (pons_held_xmm&(1<<i))) {
+                dyn->n.xmm_used |= 1<<i;
+                dyn->n.ssecache[i].reg = fpu_get_reg_xmm(dyn, w?NEON_CACHE_XMMW:NEON_CACHE_XMMR, i);
+                dyn->n.ssecache[i].write = w;
+            } else {
+                sse_get_reg(dyn, ninst, x3, i, w);
+            }
         }
     }
     if(w<0) {
         MESSAGE(LOG_DUMP, "Return in XMM0\n");
         sse_get_reg_empty(dyn, ninst, x3, 0);
     }
-    // prepare regs for native call
-    MOVx_REG(0, xRDI);
-    MOVx_REG(x1, xRSI);
-    MOVx_REG(x2, xRDX);
-    MOVx_REG(x3, xRCX);
-    MOVx_REG(x4, xR8);
-    MOVx_REG(x5, xR9);
-    // native call
-    TABLE64_(16, *(uintptr_t*)fnc);    // using x16 as scratch regs for call address
-    // Note that if need_reloc is active, the TABLE64 will trigger cancel block, 
-    // because native function might be very different on a next run: different function address, different brick, different everything basicaly
-    // and we don't have a relocation mecanism here, it's too complex
-#ifndef BOX64EC
-    restore_host_rounding(dyn, ninst);
-#endif
-    BLR(16);
-    // put return value in x64 regs
-    if(w>0) {
-        MOVx_REG(xRAX, 0);
-        MOVx_REG(xRDX, x1);
+    // Pons 0003: count calls (only when enabled, never in relocatable blocks).
+    if(pons_callstats_on && !dyn->need_reloc) {
+        uint64_t* slot = pons_callstats_slot((void*)*(uintptr_t*)fnc, (void*)((uintptr_t)fnc - 11));
+        if(slot) {
+            MOV64x(x3, (uintptr_t)slot);
+            LDRx_U12(x4, x3, 0);
+            ADDx_U12(x4, x4, 1);
+            STRx_U12(x4, x3, 0);
+        }
     }
-    // all done, restore all regs
-    LDPx_S7_postindex(xEmu, xRBX, xSP, 16);
 #ifndef BOX64EC
-    save_host_rounding(dyn, ninst);
+    // Pons 0017+0020: single-check strict rounding — read mxcsr & host_fpcr ONCE before BLR!
+    // x8 holds (mxcsr[14:13] | host_fpcr[23:22]); x9 holds host_fpcr. Both survive arg MOVs x0..x5!
+    int check_round = (BOX64ENV(dynarec_fastround) < 2);
+    if (check_round) {
+        LDRw_U12(8, xEmu, offsetof(x64emu_t, mxcsr));
+        LDRx_U12(9, xSavedSP, ARM64_FRAME_FPCR_OFFSET);
+        ORRx_REG_LSR(8, 8, 9, 9);
+        UBFXw(8, 8, 13, 2);
+    }
+#else
+    int check_round = 0;
 #endif
-    #define GO(A, B) LDPx_S7_offset(x##A, x##B, xEmu, offsetof(x64emu_t, regs[_##A]))
-    GO(RSP, RBP);
-    #undef GO
-
+    // prepare only the integer args this wrapper actually takes (0018)
+    if (nint >= 1) MOVx_REG(0, xRDI);
+    if (nint >= 2) MOVx_REG(x1, xRSI);
+    if (nint >= 3) MOVx_REG(x2, xRDX);
+    if (nint >= 4) MOVx_REG(x3, xRCX);
+    if (nint >= 5) MOVx_REG(x4, xR8);
+    if (nint >= 6) MOVx_REG(x5, xR9);
+    // Pons 0009+0016: keep RBX/RSP/RBP in ARM64 callee-saved xR9/xR10/xR11 (x19/x20/x21)
+    MOVx_REG(xR9, xRBX);
+    MOVx_REG(xR10, xRSP);
+    MOVx_REG(xR11, xRBP);
+    // native call target in x16
+    TABLE64_(16, *(uintptr_t*)fnc);
+#ifndef BOX64EC
+    if (check_round) {
+        // Fast common path (RN on both): BLR(16) + B(done) — ZERO rounding ops after BLR!
+        int ret_insns = (w > 0 && !(info & 0x08)) ? ((info & 0x20) ? 2 : 1) : 0;
+        // Fast path emits: BLR(1) + ret_insns + LDR xEmu(1) + B(1) -> slow path starts at +(3 + ret_insns) insns
+        CBNZw(8, 4 * (4 + ret_insns));
+        BLR(16);
+        if(w>0 && !(info & 0x08)) {
+            MOVx_REG(xRAX, 0);
+            if(info & 0x20) MOVx_REG(xRDX, x1);
+        }
+        LDRx_U12(xEmu, xSavedSP, PONS_FRAME_EMU_OFFSET);
+        // Slow path emits: 6(restore) + 1(BLR) + ret_insns + 1(LDR xEmu) + 10(save_host_rounding) = 18 + ret_insns insns
+        B(4 * (19 + ret_insns));
+        // Slow path (rare: non-RN rounding): x9 already holds host_fpcr, x0..x5/v0..v7/x16 intact!
+        MRS_fpcr(8);
+        EORx_REG(9, 9, 8);
+        ANDw_mask(9, 9, 10, 1);
+        CBZw(9, 12);
+        EORx_REG(8, 8, 9);
+        MSR_fpcr(8);
+        BLR(16);
+        if(w>0 && !(info & 0x08)) {
+            MOVx_REG(xRAX, 0);
+            if(info & 0x20) MOVx_REG(xRDX, x1);
+        }
+        LDRx_U12(xEmu, xSavedSP, PONS_FRAME_EMU_OFFSET);
+        save_host_rounding(dyn, ninst);
+    } else
+#endif
+    {
+        BLR(16);
+        if(w>0 && !(info & 0x08)) {
+            MOVx_REG(xRAX, 0);
+            if(info & 0x20) MOVx_REG(xRDX, x1);
+        }
+        LDRx_U12(xEmu, xSavedSP, PONS_FRAME_EMU_OFFSET);
+    }
+    // restore RBX/RSP/RBP from callee-saved regs
+    MOVx_REG(xRBX, xR9);
+    MOVx_REG(xRSP, xR10);
+    MOVx_REG(xRBP, xR11);
     fpu_popcache(dyn, ninst, x3, 1);
-    LDRx_U12(xFlags, xEmu, offsetof(x64emu_t, eflags));
     NATIVE_RESTORE_X87PC();
-    //SET_NODF();
 }
 
 void grab_segdata(dynarec_arm_t* dyn, uintptr_t addr, int ninst, int reg, int segment)
@@ -1558,6 +1628,11 @@ int x87_setround(dynarec_arm_t* dyn, int ninst, int s1, int s2, int s3)
     MRS_fpcr(s1);               // get fpscr
     MOVx_REG(s3, s1);
     BFIx(s1, s2, 22, 2);        // inject new round
+    // Pons 0012: write FPCR only if mode changes; else mark bit 63 of s3.
+    EORx_REG(s2, s1, s3);
+    CBNZx(s2, 12);
+    ORRx_mask(s3, s3, 1, 1, 0);
+    B(8);
     MSR_fpcr(s1);               // put new fpscr
     return s3;
 }
@@ -1568,6 +1643,7 @@ void x87_restoreround(dynarec_arm_t* dyn, int ninst, int s1)
     MAYUSE(dyn); MAYUSE(ninst);
     MAYUSE(s1);
     dyn->x87round_active = 0;
+    TBNZ(s1, 63, 8);            // Pons 0012: FPCR was not changed
     MSR_fpcr(s1);
 }
 
@@ -1708,14 +1784,19 @@ void sse_forget_reg(dynarec_arm_t* dyn, int ninst, int a)
 void sse_purge07cache(dynarec_arm_t* dyn, int ninst, int s1)
 {
     int old = -1;
+    pons_held_ninst = ninst;
+    pons_held_xmm = 0;
+    int skip0 = (pons_skip_xmm0_ninst == ninst);
+    pons_skip_xmm0_ninst = -1;
     for (int i=0; i<8; ++i)
         if(dyn->n.ssecache[i].v!=-1) {
+            pons_held_xmm |= 1<<i;
             if (old==-1) {
                 MESSAGE(LOG_DUMP, "\tPurge XMM0..7 Cache ------\n");
                 ++old;
             }
             dyn->n.xmm_used |= (1<<i);
-            if(dyn->n.neoncache[dyn->n.ssecache[i].reg].t == NEON_CACHE_XMMW) {
+            if(dyn->n.neoncache[dyn->n.ssecache[i].reg].t == NEON_CACHE_XMMW && !(skip0 && i==0 && dyn->n.ssecache[0].reg==0)) {
                 VSTR128_U12(dyn->n.ssecache[i].reg, xEmu, offsetof(x64emu_t, xmm[i]));
             }
             fpu_free_reg(dyn, dyn->n.ssecache[i].reg);

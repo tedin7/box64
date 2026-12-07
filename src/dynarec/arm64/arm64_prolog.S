@@ -24,7 +24,7 @@ arm64_prolog:
     stp     d12, d13, [sp, (8 *14)]
     stp     d14, d15, [sp, (8 *16)]
     mrs     x3, fpcr
-    str     x3, [sp, ARM64_FRAME_FPCR_OFFSET]
+    stp     x3, x0, [sp, ARM64_FRAME_FPCR_OFFSET]
     arm64_sync_rounding 2, 3
     //vpush     {d8-d15}    // save NEON regs?
     //setup emu -> register
