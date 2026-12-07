@@ -910,6 +910,42 @@ uintptr_t dynarec64_AVX_66_0F(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, 
                             VLDR128_U12(v1, wback, 0);
                         VEXTQ_8(v0, v1, v1, 12);
                         break;
+                    case 0xA0: // [0, 0, 2, 2]
+                        if(!MODREG)
+                            VLDR128_U12(v1, wback, 0);
+                        VTRNQ1_32(v0, v1, v1);
+                        break;
+                    case 0xF5: // [1, 1, 3, 3]
+                        if(!MODREG)
+                            VLDR128_U12(v1, wback, 0);
+                        VTRNQ2_32(v0, v1, v1);
+                        break;
+                    case 0x50: // [0, 0, 1, 1]
+                        if(!MODREG)
+                            VLDR128_U12(v1, wback, 0);
+                        VZIP1Q_32(v0, v1, v1);
+                        break;
+                    case 0xFA: // [2, 2, 3, 3]
+                        if(!MODREG)
+                            VLDR128_U12(v1, wback, 0);
+                        VZIP2Q_32(v0, v1, v1);
+                        break;
+                    case 0x88: // [0, 2, 0, 2]
+                        if(!MODREG)
+                            VLDR128_U12(v1, wback, 0);
+                        VUZP1Q_32(v0, v1, v1);
+                        break;
+                    case 0xDD: // [1, 3, 1, 3]
+                        if(!MODREG)
+                            VLDR128_U12(v1, wback, 0);
+                        VUZP2Q_32(v0, v1, v1);
+                        break;
+                    case 0x1B: // [3, 2, 1, 0]
+                        if(!MODREG)
+                            VLDR128_U12(v1, wback, 0);
+                        VREV64Q_32(v0, v1);
+                        VEXTQ_8(v0, v0, v0, 8);
+                        break;
                     case 0xE4:
                         if (!MODREG)
                             VLDR128_U12(v0, wback, 0);
