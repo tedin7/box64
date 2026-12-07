@@ -128,7 +128,8 @@ typedef struct blocklist_s {
 #endif
 } blocklist_t;
 
-#define MMAPSIZE (512*1024)     // allocate 512kb sized blocks
+size_t pons_mmapsize = 512*1024+4096;  // Pons 0014-mem
+#define MMAPSIZE pons_mmapsize
 #define MMAPSIZE64 (64*2048)   // allocate 128kb sized blocks for 64byte map
 #define MMAPSIZE128 (128*1024)  // allocate 128kb sized blocks for 128byte map
 #define DYNMMAPSZ (2*1024*1024) // allocate 2Mb block for dynarec
@@ -1921,6 +1922,131 @@ int cleanDBFromAddressRange(uintptr_t addr, size_t size, int destroy)
     return ret;
 }
 
+// Pons 0014-mem: copy-on-write jump-table leaves.
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/resource.h>
+uint64_t pons_cow_leaves = 0, pons_cow_total = 0, pons_cow_fallback = 0, pons_cow_lost = 0;
+static dev_t pons_cow_dev; static ino_t pons_cow_ino;
+int pons_cow_state = 0;
+static int pons_cow_fd = -1;
+static uint64_t pons_cow_max = 8000;
+static volatile int pons_cow_lock = 0;
+static void pons_cow_init(void)
+{
+    pons_cow_state = -1;
+    const char* e = getenv("PONS_JMPTBL_COW");
+    if(e && e[0]=='0') return;
+    e = getenv("PONS_MMAP_PACK");
+    if(e && e[0]=='0') pons_mmapsize = 512*1024;
+    const size_t sz = sizeof(uintptr_t)<<JMPTABL_SHIFT0;
+    if(box64_is32bits || (sz & (box64_pagesize-1))) return;
+    int fd = -1;
+    #ifdef __NR_memfd_create
+    fd = (int)syscall(__NR_memfd_create, "box64-jmptbl", 1 /*MFD_CLOEXEC*/);
+    #endif
+    if(fd<0) {
+        const char* dirs[] = {"/dev/shm", getenv("TMPDIR"), "/tmp"};
+        for(int i=0; i<3 && fd<0; ++i) {
+            if(!dirs[i] || !dirs[i][0]) continue;
+            char path[512];
+            snprintf(path, sizeof(path), "%s/box64-jmptbl-XXXXXX", dirs[i]);
+            fd = mkstemp(path);
+            if(fd>=0) { unlink(path); fcntl(fd, F_SETFD, FD_CLOEXEC); }
+        }
+    }
+    if(fd<0) return;
+    if(ftruncate(fd, sz)) { close(fd); return; }
+    uintptr_t* t = (uintptr_t*)InternalMmap(NULL, sz, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
+    if(t==(uintptr_t*)MAP_FAILED) { close(fd); return; }
+    for(size_t i=0; i<(sz/sizeof(uintptr_t)); ++i)
+        t[i] = (uintptr_t)native_next;
+    InternalMunmap(t, sz);
+    FILE* f = fopen("/proc/sys/vm/max_map_count", "r");
+    if(f) {
+        unsigned long mc = 0;
+        if(fscanf(f, "%lu", &mc)==1 && mc>=1000) pons_cow_max = mc/8;
+        fclose(f);
+    }
+    e = getenv("PONS_JMPTBL_COW_MAX");
+    if(e && atol(e)>0) pons_cow_max = atol(e);
+    {
+        struct rlimit rl;
+        int target = 512;
+        if(getrlimit(RLIMIT_NOFILE, &rl)==0 && rl.rlim_cur!=RLIM_INFINITY && rl.rlim_cur<1024)
+            target = rl.rlim_cur>2 ? (int)rl.rlim_cur-1 : 0;
+        int hi = target ? fcntl(fd, F_DUPFD_CLOEXEC, target) : -1;
+        if(hi>=0) { close(fd); fd = hi; }
+    }
+    struct stat st;
+    if(fstat(fd, &st) || !S_ISREG(st.st_mode) || (size_t)st.st_size!=sz) { close(fd); return; }
+    pons_cow_dev = st.st_dev;
+    pons_cow_ino = st.st_ino;
+    pons_cow_fd = fd;
+    pons_cow_state = 1;
+}
+static int pons_cow_template_ok(size_t sz)
+{
+    struct stat st;
+    return pons_cow_fd>=0 && fstat(pons_cow_fd, &st)==0 && S_ISREG(st.st_mode) && (size_t)st.st_size==sz
+        && st.st_dev==pons_cow_dev && st.st_ino==pons_cow_ino;
+}
+static void pons_cow_drop(void)
+{
+    while(__sync_lock_test_and_set(&pons_cow_lock, 1)) {}
+    if(pons_cow_state>0) { pons_cow_state = -1; ++pons_cow_lost; }
+    __sync_lock_release(&pons_cow_lock);
+}
+static uintptr_t* pons_cow_leaf(void)
+{
+    if(pons_cow_state==0) {
+        while(__sync_lock_test_and_set(&pons_cow_lock, 1)) {}
+        if(pons_cow_state==0) pons_cow_init();
+        __sync_lock_release(&pons_cow_lock);
+    }
+    if(pons_cow_state<0) return NULL;
+    const size_t sz = sizeof(uintptr_t)<<JMPTABL_SHIFT0;
+    if(__sync_fetch_and_add(&pons_cow_leaves, 1) >= pons_cow_max) goto fail;
+    if(!pons_cow_template_ok(sz)) { pons_cow_drop(); goto fail; }
+    void* p = InternalMmap(NULL, sz, PROT_READ|PROT_WRITE, MAP_PRIVATE, pons_cow_fd, 0);
+    if(p==MAP_FAILED) goto fail;
+    if(((uintptr_t*)p)[0]!=(uintptr_t)native_next || ((uintptr_t*)p)[sz/sizeof(uintptr_t)-1]!=(uintptr_t)native_next) {
+        InternalMunmap(p, sz); pons_cow_drop(); goto fail;
+    }
+    if(mapallmem) {
+        if(setting_prot) {
+            if(defered_prot_p) { InternalMunmap(p, sz); goto fail; }
+            defered_prot_sz = sz;
+            defered_prot_prot = PROT_READ|PROT_WRITE;
+            defered_prot_flags = MEM_ALLOCATED;
+            __sync_synchronize();
+            defered_prot_p = (uintptr_t)p;
+        } else
+            setProtection((uintptr_t)p, sz, PROT_READ|PROT_WRITE);
+    }
+    __sync_fetch_and_add(&pons_cow_total, 1);
+    return (uintptr_t*)p;
+fail:
+    __sync_fetch_and_sub(&pons_cow_leaves, 1);
+    __sync_fetch_and_add(&pons_cow_fallback, 1);
+    return NULL;
+}
+static void pons_leaf_free(uintptr_t* leaf, int cow)
+{
+    if(!cow) {
+        mutex_lock(&mutex_blocks);
+        cow = (pons_cow_state>0 && !findBlock((uintptr_t)leaf));
+        mutex_unlock(&mutex_blocks);
+    }
+    if(cow) {
+        InternalMunmap(leaf, sizeof(uintptr_t)<<JMPTABL_SHIFT0);
+        __sync_fetch_and_sub(&pons_cow_leaves, 1);
+    } else
+        customFree(leaf);
+}
+
 #ifdef JMPTABL_SHIFT4
 static uintptr_t *create_jmptbl(int for32bits, uintptr_t idx0, uintptr_t idx1, uintptr_t idx2, uintptr_t idx3)
 {
@@ -1952,11 +2078,15 @@ static uintptr_t *create_jmptbl(int for32bits, uintptr_t idx0, uintptr_t idx1, u
 #endif
     }
     if(box64_jmptbl3[idx3][idx2][idx1] == box64_jmptbldefault0) {
-        uintptr_t* tbl = (uintptr_t*)customMalloc((1<<JMPTABL_SHIFT0)*sizeof(uintptr_t));
-        for(int i=0; i<(1<<JMPTABL_SHIFT0); ++i)
-            tbl[i] = (uintptr_t)native_next;
+        uintptr_t* tbl = pons_cow_leaf();
+        const int pons_cow = tbl!=NULL;
+        if(!tbl) {
+            tbl = (uintptr_t*)customMalloc((1<<JMPTABL_SHIFT0)*sizeof(uintptr_t));
+            for(int i=0; i<(1<<JMPTABL_SHIFT0); ++i)
+                tbl[i] = (uintptr_t)native_next;
+        }
         if(native_lock_storeifref(&box64_jmptbl3[idx3][idx2][idx1], tbl, box64_jmptbldefault0)!=tbl)
-            customFree(tbl);
+            pons_leaf_free(tbl, pons_cow);
 #ifdef TRACE_MEMSTAT
         else {
             jmptbl_allocated += (1<<JMPTABL_SHIFT0)*sizeof(uintptr_t);
@@ -1984,11 +2114,15 @@ static uintptr_t *create_jmptbl(int for32bits, uintptr_t idx0, uintptr_t idx1, u
     }
     if(for32bits) return NULL;
     if(box64_jmptbl2[idx2][idx1] == box64_jmptbldefault0) {
-        uintptr_t* tbl = (uintptr_t*)customMalloc((1<<JMPTABL_SHIFT0)*sizeof(uintptr_t));
-        for(int i=0; i<(1<<JMPTABL_SHIFT0); ++i)
-            tbl[i] = (uintptr_t)native_next;
+        uintptr_t* tbl = pons_cow_leaf();
+        const int pons_cow = tbl!=NULL;
+        if(!tbl) {
+            tbl = (uintptr_t*)customMalloc((1<<JMPTABL_SHIFT0)*sizeof(uintptr_t));
+            for(int i=0; i<(1<<JMPTABL_SHIFT0); ++i)
+                tbl[i] = (uintptr_t)native_next;
+        }
         if(native_lock_storeifref(&box64_jmptbl2[idx2][idx1], tbl, box64_jmptbldefault0)!=tbl)
-            customFree(tbl);
+            pons_leaf_free(tbl, pons_cow);
 #ifdef TRACE_MEMSTAT
         else {
             jmptbl_allocated += (1<<JMPTABL_SHIFT0)*sizeof(uintptr_t);
@@ -3552,7 +3686,7 @@ void fini_custommem_helper(box64context_t *ctx)
             if(box64_jmptbl2[i2]!=box64_jmptbldefault1) {
                 for (int i1=0; i1<(1<<JMPTABL_SHIFT1); ++i1)
                     if(box64_jmptbl2[i2][i1]!=box64_jmptbldefault0) {
-                        customFree(box64_jmptbl2[i2][i1]);
+                        pons_leaf_free(box64_jmptbl2[i2][i1], 0);
                     }
                 #ifndef JMPTABL_SHIFT4
                 if(i2)
