@@ -4437,6 +4437,8 @@ EXPORT void* my_mmap64(x64emu_t* emu, void *addr, size_t length, int prot, int f
         e = errno;
     } else {
         ret = box_mmap(addr, length, prot, flags, fd, offset);
+        if(ret == MAP_FAILED && errno == EACCES && emu && (prot & PROT_EXEC) && !(flags & MAP_ANONYMOUS))
+            ret = box_mmap(addr, length, prot & ~PROT_EXEC, flags, fd, offset);
         e = errno;
     }
     if(emu && box64_is32bits && ret!=MAP_FAILED && ((ret>(void*)0xc0000000) || (ret+length>(void*)0xc0000000))) {
@@ -4671,6 +4673,8 @@ EXPORT int my_mprotect(x64emu_t* emu, void *addr, unsigned long len, int prot)
     uintptr_t start = (uintptr_t)addr;
     if(box64_pagesize == X86_PAGE_SIZE) {
         int ret = mprotect(addr, len, prot);
+        if(ret < 0 && errno == EACCES && (prot & PROT_EXEC))
+            ret = mprotect(addr, len, prot & ~PROT_EXEC);
         if(!ret && len) {
             updateProtection(start, len, prot);
             setGuestProtection(start, len, prot, 0);
