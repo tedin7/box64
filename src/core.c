@@ -1610,6 +1610,191 @@ int initialize(int argc, const char **argv, char** env, x64emu_t** emulator, elf
     return 0;
 }
 
+// Pons 0002: periodic / on-request DynaCache saving (see tools/box64/patches/apply.py).
+#include <pthread.h>
+#include <signal.h>
+#include <sys/stat.h>
+void SerializeAllMapping();
+void testAllBlocks();
+
+static void* pons_dynacache_saver(void* arg)
+{
+    (void)arg;
+    const char* flush = getenv("PONS_DYNACACHE_FLUSH");
+    const char* period_env = getenv("PONS_DYNACACHE_PERIOD");
+    const long period = period_env ? strtol(period_env, NULL, 10) : 0;
+    struct stat st;
+    long long seen = (flush && stat(flush, &st) == 0) ? (long long)st.st_mtime : 0;
+    long waited = 0, ticks = 0;
+    const int memstats = getenv("PONS_MEMSTATS") != NULL;
+    while (!box64_quit) {
+        sleep(2);
+        waited += 2;
+        if (memstats && ++ticks % 5 == 0)
+            testAllBlocks();
+        int save = period > 0 && waited >= period;
+        if (flush && stat(flush, &st) == 0 && (long long)st.st_mtime != seen) {
+            seen = (long long)st.st_mtime;
+            save = 1;
+        }
+        if (save && !box64_quit) {
+            SerializeAllMapping();
+            waited = 0;
+        }
+    }
+    return NULL;
+}
+
+static void pons_start_dynacache_saver(void)
+{
+    if (!getenv("PONS_MEMSTATS")) {
+        if (!BOX64ENV(dynacache) || BOX64ENV(dynacache) == 2)
+            return;
+        if (!getenv("PONS_DYNACACHE_FLUSH") && !getenv("PONS_DYNACACHE_PERIOD"))
+            return;
+    }
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, pons_dynacache_saver, NULL) == 0)
+        pthread_detach(thread);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+}
+
+// Pons 0003: native call statistics (see tools/box64/patches/apply.py).
+#define PP_STATS_SIZE 4096
+typedef struct { uintptr_t fn; uint64_t count; const char* name; } pp_stat_t;
+static pp_stat_t pp_stats[PP_STATS_SIZE];
+static pthread_mutex_t pp_stats_mutex = PTHREAD_MUTEX_INITIALIZER;
+int pons_callstats_on = 0;
+static const char* pp_stats_file = NULL;
+
+static pp_stat_t* pp_stats_find(uintptr_t fn)
+{
+    unsigned h = (unsigned)(((uint64_t)(fn >> 2) * 0x9E3779B97F4A7C15ULL) >> 52);
+    for (int i = 0; i < PP_STATS_SIZE; ++i) {
+        pp_stat_t* e = &pp_stats[(h + i) & (PP_STATS_SIZE - 1)];
+        uintptr_t k = __atomic_load_n(&e->fn, __ATOMIC_ACQUIRE);
+        if (k == fn)
+            return e;
+        if (!k)
+            return NULL;
+    }
+    return NULL;
+}
+
+static pp_stat_t* pp_stats_get(uintptr_t fn, void* bridge)
+{
+    pp_stat_t* e = pp_stats_find(fn);
+    if (e)
+        return e;
+    pthread_mutex_lock(&pp_stats_mutex);
+    e = pp_stats_find(fn);
+    if (!e) {
+        unsigned h = (unsigned)(((uint64_t)(fn >> 2) * 0x9E3779B97F4A7C15ULL) >> 52);
+        for (int i = 0; i < PP_STATS_SIZE; ++i) {
+            pp_stat_t* c = &pp_stats[(h + i) & (PP_STATS_SIZE - 1)];
+            if (!c->fn) {
+                const char* n = (bridge ? GetBridgeName(bridge) : NULL);
+                if (!n)
+                    n = GetNativeName((void*)fn, 1);
+                c->name = strdup(n ? n : "?");
+                __atomic_store_n(&c->fn, fn, __ATOMIC_RELEASE);
+                e = c;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&pp_stats_mutex);
+    return e;
+}
+
+uint64_t* pons_callstats_slot(void* fn, void* bridge)
+{
+    pp_stat_t* e = pp_stats_get((uintptr_t)fn, bridge);
+    return e ? &e->count : NULL;
+}
+
+void pons_callstats_count(void* fn, void* bridge)
+{
+    pp_stat_t* e = pp_stats_get((uintptr_t)fn, bridge);
+    if (e)
+        __atomic_fetch_add(&e->count, 1, __ATOMIC_RELAXED);
+}
+
+static int pp_stats_cmp(const void* a, const void* b)
+{
+    const pp_stat_t* x = a;
+    const pp_stat_t* y = b;
+    return (x->count < y->count) - (x->count > y->count);
+}
+
+static void pp_stats_dump(void)
+{
+    if (!pp_stats_file)
+        return;
+    static pp_stat_t snap[PP_STATS_SIZE];
+    static pthread_mutex_t dump_mutex = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&dump_mutex);
+    int n = 0;
+    for (int i = 0; i < PP_STATS_SIZE; ++i) {
+        uintptr_t k = __atomic_load_n(&pp_stats[i].fn, __ATOMIC_ACQUIRE);
+        if (k) {
+            snap[n].fn = k;
+            snap[n].name = pp_stats[i].name;
+            snap[n].count = __atomic_load_n(&pp_stats[i].count, __ATOMIC_RELAXED);
+            ++n;
+        }
+    }
+    qsort(snap, n, sizeof(pp_stat_t), pp_stats_cmp);
+    char tmp[4096];
+    if (snprintf(tmp, sizeof(tmp), "%s.tmp", pp_stats_file) < (int)sizeof(tmp)) {
+        FILE* f = fopen(tmp, "w");
+        if (f) {
+            for (int i = 0; i < n; ++i)
+                fprintf(f, "%llu %s\n", (unsigned long long)snap[i].count, snap[i].name ? snap[i].name : "?");
+            int ok = fflush(f) == 0;
+            fclose(f);
+            if (ok)
+                rename(tmp, pp_stats_file);
+        }
+    }
+    pthread_mutex_unlock(&dump_mutex);
+}
+
+static void* pp_stats_thread(void* arg)
+{
+    (void)arg;
+    long waited = 0;
+    while (!box64_quit) {
+        sleep(2);
+        waited += 2;
+        if (waited >= 10) {
+            pp_stats_dump();
+            waited = 0;
+        }
+    }
+    return NULL;
+}
+
+static void pons_start_callstats(void)
+{
+    const char* file = getenv("PONS_CALLSTATS");
+    if (!file || !*file)
+        return;
+    pp_stats_file = file;
+    pons_callstats_on = 1;
+    atexit(pp_stats_dump);
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, pp_stats_thread, NULL) == 0)
+        pthread_detach(thread);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+}
+
 int emulate(x64emu_t* emu, elfheader_t* elf_header)
 {
     // get entrypoint
@@ -1617,6 +1802,8 @@ int emulate(x64emu_t* emu, elfheader_t* elf_header)
 
     atexit(endBox64);
     loadProtectionFromMap();
+    pons_start_dynacache_saver();
+    pons_start_callstats();
 
     // emulate!
     printf_log(LOG_DEBUG, "Start x64emu on Main\n");

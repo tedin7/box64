@@ -29,6 +29,8 @@
 #include "librarian.h"
 #include "emit_signals.h"
 #include "tools/bridge_private.h"
+extern int pons_callstats_on;
+void pons_callstats_count(void* fn, void* bridge);
 
 #include <elf.h>
 #include "elfloader.h"
@@ -130,6 +132,7 @@ void x64Int3(x64emu_t* emu, uintptr_t* addr)
             RESET_FLAGS(emu);
             wrapper_t w = bridge->w;
             a = F64(addr);
+            if(pons_callstats_on) pons_callstats_count((void*)a, bridge);
             R_RIP = *addr;
             /* This part can be used to trace only 1 specific lib (but it is quite slow)
             elfheader_t *h = FindElfAddress(my_context, *(uintptr_t*)(R_ESP));
